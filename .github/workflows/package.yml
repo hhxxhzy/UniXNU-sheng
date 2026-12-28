@@ -411,7 +411,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           ./unixnu build userdata -D ../device --os macos-27 --ipsw "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
-          WD="${{ steps.refs.outputs.work_dir }}/userdata"
+          WD="${{ github.workspace }}/${{ steps.refs.outputs.work_dir }}/userdata"
           ls -lh "$WD"
           test -s "$WD/userdata-root.img"
           cat "$WD/userdata-root.json"
