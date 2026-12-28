@@ -324,6 +324,36 @@ jobs:
               raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
           PY
 
+      - name: dual-boot partition patch (find 'macos' partition + LBA geometry)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          rh = Path('device/drivers/ShengUfs/RootLayout.h')
+          txt = rh.read_text(encoding='utf-8')
+          new_txt, n = re.subn(r'static const char wanted\[\]\s*=\s*"userdata";', 'static const char wanted[] = "macos";', txt)
+          if n != 1 or new_txt == txt:
+              raise SystemExit(f"RootLayout.h patch failed: matches={n}")
+          rh.write_text(new_txt, encoding='utf-8')
+          print("Patched RootLayout.h OK")
+
+          bt = Path('device/board.toml')
+          btxt = bt.read_text(encoding='utf-8')
+          m = re.search(r'(\["userdata"\][\s\S]*?)(?=\n\[|\Z)', btxt)
+          if not m:
+              raise SystemExit('board.toml ["userdata"] section not found')
+          sec = m.group(1)
+          sec_new = re.sub(r'("first_lba"\s*=\s*)\d+', r'\g<1>28260608', sec)
+          sec_new = re.sub(r'("last_lba"\s*=\s*)\d+', r'\g<1>64007162', sec_new)
+          if sec_new == sec:
+              raise SystemExit('board.toml userdata LBA patch made no change')
+          btxt = btxt[:m.start(1)] + sec_new + btxt[m.end(1):]
+          bt.write_text(btxt, encoding='utf-8')
+          print("Patched board.toml userdata section:")
+          print(sec_new)
+          PY
+
       - name: package
         working-directory: device
         env:
@@ -367,16 +397,40 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: installation-seed-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
-          retention-days: 1
+          retention-days: 7
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+
+      - name: build userdata-root.img (root OS image bundle from Apple IPSW)
+        working-directory: UniXNU
+        env:
+          UNIXNU_PAGE_SIZE: "16384"
+          UNIXNU_GPU_BACKEND: "native"
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ./unixnu build userdata -D ../device --os macos-27 --ipsw "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
+          WD="${{ steps.refs.outputs.work_dir }}/userdata"
+          ls -lh "$WD"
+          test -s "$WD/userdata-root.img"
+          cat "$WD/userdata-root.json"
+
+      - name: upload userdata-root image
+        uses: actions/upload-artifact@v4
+        with:
+          name: userdata-root-macos-16k
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/userdata/userdata-root.img
+            ${{ steps.refs.outputs.work_dir }}/userdata/userdata-root.json
 
       - name: images
         uses: actions/upload-artifact@v4
         with:
           name: images-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}${{ inputs.ram == 'all' && '' || format('-{0}', inputs.ram) }}
-          retention-days: 1
+          retention-days: 7
           if-no-files-found: error
           path: |
             ${{ steps.refs.outputs.work_dir }}/boot/boot*.img
