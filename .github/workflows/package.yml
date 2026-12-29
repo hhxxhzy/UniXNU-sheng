@@ -10,11 +10,11 @@ name: package
 on:
   workflow_dispatch:
     inputs:
-       runner:
+      runner:
         description: "GitHub hosted runner label"
         type: string
         default: "macos-26"
-     os:
+      os:
         description: "OS profile of the images"
         type: choice
         options: ["macos", "27", "26", "17"]
