@@ -1,0 +1,95 @@
+name: build-diag-ramdisk
+
+on:
+  push:
+    branches: [diag-usbserial]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install cross compiler
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Fetch static ARM64 busybox
+        run: |
+          set -e
+          mkdir -p work
+          cd work
+          curl -fL --retry 3 -o busybox.deb "https://ports.ubuntu.com/ubuntu-ports/pool/main/b/busybox/busybox-static_1.37.0-4ubuntu1_arm64.deb" || \
+            curl -fL --retry 3 -o busybox.deb "http://ports.ubuntu.com/ubuntu-ports/pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3.1_arm64.deb"
+          dpkg-deb -x busybox.deb bb_root
+          cp "$(find bb_root -name busybox -type f | head -n1)" busybox
+          chmod +x busybox
+          python3 - <<'PY'
+          import struct
+          b = open('busybox', 'rb').read(20)
+          assert b[:4] == b'\x7fELF' and struct.unpack('<H', b[18:20])[0] == 183, 'busybox not aarch64 ELF'
+          print('busybox aarch64 ELF verified')
+          PY
+
+      - name: Compile diag_init and build cpio.gz
+        run: |
+          set -e
+          cd work
+          aarch64-linux-gnu-gcc -static -O2 -pthread -Wall -o init ../package/diag/diag_init.c
+          file init busybox
+          mkdir -p rootfs/bin
+          cp init rootfs/init
+          chmod 755 rootfs/init
+          cp busybox rootfs/bin/busybox
+          chmod 755 rootfs/bin/busybox
+          ln -s busybox rootfs/bin/sh
+          cp ../package/diag/diag_mod_order.txt rootfs/diag_mod_order.txt
+          python3 - <<'PY'
+          import gzip, hashlib, os
+          from pathlib import Path
+
+          def build_cpio(root):
+              entries = []
+              root = Path(root)
+              def walk(rel):
+                  p = root / rel if rel else root
+                  if p.is_symlink():
+                      entries.append((rel, 0o120777, os.readlink(p).encode()))
+                  elif p.is_dir():
+                      if rel: entries.append((rel, 0o40755, b''))
+                      for child in sorted(p.iterdir()):
+                          walk(f"{rel}/{child.name}" if rel else child.name)
+                  elif p.is_file():
+                      mode = 0o100755 if (p.stat().st_mode & 0o111) else 0o100644
+                      entries.append((rel, mode, p.read_bytes()))
+              walk('')
+              out = bytearray()
+              for ino, (name, mode, data) in enumerate(entries + [('TRAILER!!!', 0, b'')], 1):
+                  path = name.encode() + b'\0'
+                  out += b'070701' + b''.join(b'%08x' % v for v in (ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(path), 0)) + path
+                  out += b'\0' * (-len(out) % 4) + data
+                  out += b'\0' * (-len(out) % 4)
+              return bytes(out)
+
+          c = build_cpio('rootfs')
+          gz = gzip.compress(c, 9, mtime=0)
+          Path('diag_ramdisk.cpio.gz').write_bytes(gz)
+          print('cpio bytes:', len(c), 'gzip bytes:', len(gz), 'sha256:', hashlib.sha256(gz).hexdigest())
+          PY
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: diag-ramdisk-v1
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            work/diag_ramdisk.cpio.gz
+            work/init
