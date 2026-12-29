@@ -64,7 +64,7 @@ jobs:
           boot_orig = Path('images/boot/boot-12gb.img').read_bytes()
           man = json.loads(Path('images/package.manifest.json').read_text())
           orig_sha = hashlib.sha256(Path('images/payload/payload.img').read_bytes()).hexdigest()
-          assert orig_sha == man['outputs']['payload']['sha256'], "payload sha mismatch"
+          assert orig_sha == man['outputs']['payload.img']['sha256'], "payload sha mismatch"
 
           subprocess.run(['mcopy', '-i', 'images/payload/payload.img', '::/EFI/UniXNU/unixnu.toml', 'unixnu_before.toml'], check=True)
           orig_txt = Path('unixnu_before.toml').read_text()
