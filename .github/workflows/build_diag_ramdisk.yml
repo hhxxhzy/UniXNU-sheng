@@ -51,6 +51,7 @@ jobs:
           chmod 755 rootfs/bin/busybox
           ln -s busybox rootfs/bin/sh
           cp ../package/diag/diag_mod_order.txt rootfs/diag_mod_order.txt
+          grep -v -E '^(ufs_qcom|phy-qcom-ufs|phy-qcom-ufs-qmp-v4-kalama|ufshcd-crypto-qti)\.ko$' rootfs/diag_mod_order.txt > rootfs/mod_nonufs.txt
           python3 - <<'PY'
           import gzip, hashlib, os
           from pathlib import Path

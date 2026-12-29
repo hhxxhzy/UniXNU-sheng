@@ -95,7 +95,7 @@ static void write_serial_best_effort(int fd, const char *data, size_t n) {
 }
 
 static void ring_flush_locked(void) {
-    if (!pending_len) return;
+    if (ring_fd < 0 || !pending_len || !pending_buf || !slot_buf) return;
     size_t pos = 0;
     while (pos < pending_len) {
         size_t chunk = pending_len - pos;
@@ -136,16 +136,23 @@ static void emit_log_nolock(const char *msg, size_t n, int to_console, int urgen
         if (to_console && tty0_fd >= 0) write(tty0_fd, line, n - j + 2);
         free(line);
     }
-    if (ring_fd >= 0 && pending_buf) {
-        /* also persist the text into the UFS ring */
-        size_t copy = n;
-        if (pending_len + copy + 2 >= PAYLOAD_MAX * 2) ring_flush_locked();
-        if (copy <= PAYLOAD_MAX) {
-            memcpy(pending_buf + pending_len, msg, copy);
-            pending_len += copy;
-            if (pending_len && pending_buf[pending_len - 1] != '\n') pending_buf[pending_len++] = '\n';
-            if (urgent || pending_len > 3000) ring_flush_locked();
+    if (pending_buf) {
+        /* buffer early logs even before UFS ring is ready; flush once ring_fd >= 0 */
+#define PENDING_CAP (1024u * 1024u)
+        size_t copy = n < 4096 ? n : 4096;
+        if (pending_len + copy + 2 >= PENDING_CAP) {
+            if (ring_fd >= 0) {
+                ring_flush_locked();
+            } else {
+                /* ring not ready yet: drop oldest half so newest boot logs survive */
+                memmove(pending_buf, pending_buf + PENDING_CAP / 2, PENDING_CAP / 2);
+                pending_len = PENDING_CAP / 2;
+            }
         }
+        memcpy(pending_buf + pending_len, msg, copy);
+        pending_len += copy;
+        if (pending_len && pending_buf[pending_len - 1] != '\n') pending_buf[pending_len++] = '\n';
+        if (ring_fd >= 0 && (urgent || pending_len > 3000)) ring_flush_locked();
     }
 }
 
@@ -311,9 +318,9 @@ static int insmod_file(const char *path) {
     return r == 0 ? 0 : -e;
 }
 
-static void load_diag_modules(void) {
-    FILE *f = fopen("/diag_mod_order.txt", "r");
-    if (!f) { log_diag("CRIT: missing /diag_mod_order.txt"); return; }
+static void load_modules_list(const char *list_path, const char *label) {
+    FILE *f = fopen(list_path, "r");
+    if (!f) { log_diag("CRIT: missing %s", list_path); return; }
     char mods[256][128];
     int nm = 0;
     char line[256];
@@ -322,7 +329,7 @@ static void load_diag_modules(void) {
         if (line[0]) { strncpy(mods[nm], line, 127); mods[nm][127] = 0; nm++; }
     }
     fclose(f);
-    log_diag("loading %d closure modules (UFS + USB + WDT)", nm);
+    log_diag("loading %s list: %d modules (%s)", label, nm, list_path);
     int still_fail[256];
     for (int i = 0; i < nm; i++) still_fail[i] = 1;
     int ok = 0;
@@ -340,9 +347,49 @@ static void load_diag_modules(void) {
             if (r == 0 || r == -17) { still_fail[i] = 0; nok++; }
             else { nfail++; if (pass == 1) log_diag("  mod fail %s ret=%d (%s)", mods[i], r, strerror(-r)); }
         }
-        log_diag("module pass%d: ok=%d fail=%d", pass + 1, nok, nfail);
+        log_diag("module %s pass%d: ok=%d fail=%d", label, pass + 1, nok, nfail);
         if (pass == 0) usleep(300000);
     }
+}
+
+static void *bg_storage_thread(void *arg) {
+    (void)arg;
+    sleep(3); /* give USB gadget a clean head start without concurrent module probe storm */
+    load_modules_list("/diag_mod_order.txt", "all-ufs");
+    find_ring_device();
+    if (ring_fd >= 0) {
+        pthread_mutex_lock(&log_mtx);
+        ring_flush_locked();
+        pthread_mutex_unlock(&log_mtx);
+    }
+    dump_pstore();
+    log_diag("background UFS ring + pstore setup complete");
+    return NULL;
+}
+
+static void *role_keepalive_thread(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 45; i++) {
+        set_usb_role_device();
+        sleep(2);
+    }
+    return NULL;
+}
+
+static void log_udc_states(const char *prefix) {
+    DIR *d = opendir("/sys/class/udc");
+    if (!d) { log_diag("%s: no /sys/class/udc", prefix); return; }
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char sp[256];
+        snprintf(sp, sizeof(sp), "/sys/class/udc/%s/state", e->d_name);
+        FILE *f = fopen(sp, "r");
+        char st[64] = "?";
+        if (f) { if (fgets(st, sizeof(st), f)) st[strcspn(st, "\r\n")] = 0; fclose(f); }
+        log_diag("%s: UDC %s state=%s", prefix, e->d_name, st);
+    }
+    closedir(d);
 }
 
 static void *kmsg_thread(void *arg) {
@@ -482,7 +529,8 @@ static int setup_usb_acm_gadget(void) {
     int sr2 = symlink(f2, l2);
     log_diag("gadget symlink acm0=%d acm1=%d", sr1, sr2);
 
-    for (int t = 0; t < 30; t++) {
+    for (int t = 0; t < 60; t++) {
+        set_usb_role_device();
         DIR *ud = opendir("/sys/class/udc");
         if (ud) {
             struct dirent *ue = readdir(ud);
@@ -492,17 +540,20 @@ static int setup_usb_acm_gadget(void) {
                 strncpy(udcname, ue->d_name, sizeof(udcname) - 1);
                 udcname[sizeof(udcname) - 1] = 0;
                 closedir(ud);
+                if (t % 5 == 0) log_udc_states("bind-try");
                 int r = put_file("/sys/kernel/config/usb_gadget/diag/UDC", udcname);
-                log_diag("bound UDC %s ret=%d errno=%d", udcname, r, r ? errno : 0);
-                if (r == 0) return 0;
+                int e = r ? -r : 0;
+                log_diag("bind UDC %s ret=%d (%s)", udcname, r, r ? strerror(e) : "OK");
+                if (r == 0) { log_udc_states("bound"); return 0; }
                 sleep(1);
                 continue;
             }
             closedir(ud);
         }
-        if (t % 5 == 0) log_diag("waiting for UDC... (%d/30)", t);
+        if (t % 5 == 0) log_diag("waiting for UDC... (%d/60)", t);
         sleep(1);
     }
+    log_udc_states("final");
     log_diag("CRIT: no UDC found or bind failed");
     return -1;
 }
@@ -626,44 +677,45 @@ int main(int argc, char **argv) {
 
     setup_busybox_links();
     syscall(SYS_getrandom, &boot_id, sizeof(boot_id), 0);
-    pending_buf = malloc(PAYLOAD_MAX * 2 + 64);
+    pending_buf = malloc(1024 * 1024 + 64);
     slot_buf = aligned_alloc(SLOT_SIZE, SLOT_SIZE);
     prev_dump_buf = malloc(8 * 1024 * 1024);
 
     log_diag("======================================================");
-    log_diag("ShengDiag init v1 starting (boot_id=0x%x)", boot_id);
+    log_diag("ShengDiag init v2 (USB-first) starting (boot_id=0x%x)", boot_id);
     struct utsname un;
     if (uname(&un) == 0) log_diag("kernel: %s %s %s", un.sysname, un.release, un.machine);
 
-    /* 1. load UFS+USB+WDT driver closure from vendor ramdisk's /lib/modules (or /mods) */
-    load_diag_modules();
-
-    /* 2. watchdog keepalive */
+    /* kmsg streamer + ring flusher run from second 0 */
     pthread_t th;
-    pthread_create(&th, NULL, watchdog_thread, NULL);
-    pthread_detach(th);
-
-    /* 3. find macos partition and init UFS persistent raw log ring */
-    find_ring_device();
-
-    /* 4. mount pstore and dump any previous panic oops */
-    dump_pstore();
-
-    /* 5. start log flusher & kernel message streamer */
     pthread_create(&th, NULL, ring_flusher_thread, NULL);
     pthread_detach(th);
     pthread_create(&th, NULL, kmsg_thread, NULL);
     pthread_detach(th);
-
-    /* 6. USB ACM dual gadget */
-    int gu = setup_usb_acm_gadget();
-    log_diag("usb gadget setup result=%d", gu);
     pthread_create(&th, NULL, serial_log_setup_thread, NULL);
     pthread_detach(th);
     pthread_create(&th, NULL, shell_thread, NULL);
     pthread_detach(th);
 
-    log_diag("ShengDiag boot sequence complete. Ring=%s serial gadget=%s", ring_dev, gu == 0 ? "ready" : "failed");
+    /* 1. load non-UFS modules (USB controller, UCSI/role-switch, glink, clk, phy, WDT) FIRST */
+    load_modules_list("/mod_nonufs.txt", "usb-priority");
+
+    /* 2. watchdog keepalive + USB role keep-device enforcement */
+    pthread_create(&th, NULL, watchdog_thread, NULL);
+    pthread_detach(th);
+    pthread_create(&th, NULL, role_keepalive_thread, NULL);
+    pthread_detach(th);
+
+    /* 3. bring up USB ACM dual gadget IMMEDIATELY (no UFS wait) */
+    int gu = setup_usb_acm_gadget();
+    log_diag("usb gadget setup result=%d", gu);
+    log_udc_states("after-gadget");
+
+    /* 4. UFS + rest modules + log ring + pstore in background thread */
+    pthread_create(&th, NULL, bg_storage_thread, NULL);
+    pthread_detach(th);
+
+    log_diag("ShengDiag v2 main init complete (bg UFS continuing). serial gadget=%s", gu == 0 ? "ready" : "failed");
 
     /* keep /init alive (PID 1 must not exit or kernel panics!) */
     for (;;) sleep(60);
