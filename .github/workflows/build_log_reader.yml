@@ -1,9 +1,10 @@
-name: build-log-reader
+name: build-usb-log
 on:
   push:
     branches: [dual-macos]
     paths:
       - .github/workflows/build_log_reader.yml
+      - package/usb-log/usb_log_export.c
   workflow_dispatch:
 
 permissions:
@@ -12,155 +13,82 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - name: deps
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y g++-aarch64-linux-gnu zstd file curl
+          sudo apt-get install -y gcc-aarch64-linux-gnu zstd curl
 
-      - name: download kernel, busybox and modules
+      - name: download pinned 7.2.6-mac kernel and modules
         run: |
           set -e
           mkdir -p work
           cd work
-          curl -fL --retry 5 -o boot_sheng_singleboot.img "https://github.com/ianchb/sm8550-mainline/releases/download/7.3.4/boot_sheng_singleboot.img"
-          curl -fL --retry 5 -o linux-xiaomi-sheng.deb "https://github.com/ianchb/sm8550-mainline/releases/download/7.3.4/linux-xiaomi-sheng.deb"
-          curl -fL --retry 5 -o busybox.deb "http://ports.ubuntu.com/ubuntu-ports/pool/main/b/busybox/busybox-static_1.37.0-4ubuntu1_arm64.deb" || \
-            curl -fL --retry 5 -o busybox.deb "http://ports.ubuntu.com/ubuntu-ports/pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3.1_arm64.deb"
-          dpkg-deb -x busybox.deb bb_root
-          cp "$(find bb_root -name busybox -type f | head -n1)" busybox
-          chmod +x busybox
+          curl -fL --retry 5 -o boot_sheng_singleboot.img "https://github.com/ianchb/sm8550-mainline/releases/download/7.2.6-mac/boot_sheng_singleboot.img"
+          curl -fL --retry 5 -o linux-xiaomi-sheng.deb "https://github.com/ianchb/sm8550-mainline/releases/download/7.2.6-mac/linux-xiaomi-sheng.deb"
           mkdir -p debroot
           dpkg-deb -x linux-xiaomi-sheng.deb debroot
-          find debroot -name modules.dep
-          find debroot -name '*.ko.zst' | wc -l
+          KO_ZST=$(find debroot -name 'nvmem-reboot-mode.ko.zst' | head -n1)
+          echo "Found KO: $KO_ZST"
+          zstd -q -d -f "$KO_ZST" -o nvmem-reboot-mode.ko
+          ls -lh boot_sheng_singleboot.img nvmem-reboot-mode.ko
 
-      - name: build full module-closure initramfs and log.img
+      - name: compile init and pack v0 images
         run: |
           set -e
           cd work
-          BASE="https://raw.githubusercontent.com/UniXNU/UniXNU-sheng/v1.1.1/package/linux-log"
-          curl -fL -o build-linux-log-boot.py "$BASE/build-linux-log-boot.py"
-          curl -fL -o init.orig "$BASE/init"
-          curl -fL -o rebootbl.cpp "$BASE/rebootbl.cpp"
-          aarch64-linux-gnu-g++ -nostdlib -static -fno-stack-protector -fno-exceptions -fno-rtti -Wl,-e,start -o rebootbl rebootbl.cpp
-
+          aarch64-linux-gnu-gcc -static -Os -Wall -Wextra ../package/usb-log/usb_log_export.c -o init
           python3 - <<'PY'
+          import gzip, hashlib, struct
           from pathlib import Path
-          import subprocess, re
 
-          dep_file = next(Path('debroot').rglob('modules.dep'))
-          mod_root = dep_file.parent
-          print("module root:", mod_root)
-          raw_dep = {}
-          for line in dep_file.read_text().splitlines():
-              name, _, deps = line.partition(':')
-              key = (mod_root / name).relative_to(mod_root).as_posix()
-              deps_list = []
-              for d in deps.split():
-                  if not d: continue
-                  dp = (Path('.') / d)
-                  # deps in modules.dep are relative to mod_root
-                  resolved = Path(d).as_posix()
-                  deps_list.append(resolved)
-              raw_dep[key] = deps_list
+          def cpio(entries):
+              out = bytearray()
+              for ino, (name, mode, data) in enumerate(entries + [('TRAILER!!!', 0, b'')], 1):
+                  path = name.encode() + b'\0'
+                  out += b'070701' + b''.join(b'%08x' % v for v in (ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(path), 0)) + path
+                  out += b'\0' * (-len(out) % 4) + data
+                  out += b'\0' * (-len(out) % 4)
+              return bytes(out)
 
-          keys_by_base = {}
-          for k in raw_dep:
-              keys_by_base.setdefault(Path(k).name, []).append(k)
+          boot = Path('boot_sheng_singleboot.img').read_bytes()
+          kernel_size, kernel_addr, ramdisk_size, ramdisk_addr, second_size, second_addr, tags, page, version, os_version = struct.unpack_from('<10I', boot, 8)
+          assert boot[:8] == b'ANDROID!' and version == 0 and page == 4096 and ramdisk_size == 0
+          kernel = boot[page:page + kernel_size]
 
-          patterns = [
-              r'^nvmem-reboot-mode', r'^syscon-reboot-mode', r'^reboot-mode',
-              r'^libcomposite', r'^usb_f_acm', r'^usb_f_serial', r'^u_serial', r'^u_ether', r'^usb_f_ecm', r'^usb_f_rndis', r'^rndis_host', r'^cdc_ether',
-              r'^dwc3', r'^phy-qcom-qusb2', r'^phy-qcom-qmp-usb', r'^usbcore',
-              r'^ufshcd', r'^ufs_qcom', r'^ufs-qcom', r'^phy-qcom-ufs', r'^scsi_mod', r'^sd_mod',
-          ]
-          roots = []
-          for b in sorted(keys_by_base):
-              if any(re.search(p, b) for p in patterns):
-                  roots.extend(keys_by_base[b])
-          print("root count:", len(roots), [Path(r).name for r in roots])
+          rd = gzip.compress(cpio([
+              ('dev', 0o40755, b''),
+              ('dev/console', 0o20600, b''),
+              ('init', 0o100755, Path('init').read_bytes()),
+              ('nvmem-reboot-mode.ko', 0o100644, Path('nvmem-reboot-mode.ko').read_bytes()),
+          ]), 9, mtime=0)
+          print('initrd gz size', len(rd), 'kernel', len(kernel))
 
-          order = []
-          seen = set()
-          visiting = set()
-          by_rel_norm = {str(Path(k).as_posix()): k for k in raw_dep}
-          def add(k):
-              kn = Path(k).as_posix()
-              matches = []
-              if kn in raw_dep:
-                  matches = [kn]
-              else:
-                  matches = [key for key in raw_dep if key.endswith('/' + kn) or Path(key).name == Path(kn).name]
-              if not matches:
-                  print("  WARN unresolved dep:", k)
-                  return
-              mk = matches[0]
-              if mk in seen: return
-              if mk in visiting: return
-              visiting.add(mk)
-              for d in raw_dep[mk]:
-                  add(d)
-              visiting.discard(mk)
-              seen.add(mk)
-              order.append(mk)
-
-          for r in sorted(roots):
-              add(r)
-
-          out_mod = Path('mods_out')
-          out_mod.mkdir(exist_ok=True)
-          load_names = []
-          total_sz = 0
-          for rel in order:
-              src = mod_root / rel
-              dst_name = Path(rel).name
-              dst = out_mod / dst_name
-              if dst_name.endswith('.zst'):
-                  subprocess.run(['zstd', '-q', '-d', '-f', str(src), '-o', str(out_mod / dst_name[:-4])], check=True)
-                  dst_name = dst_name[:-4]
-              else:
-                  dst.write_bytes(src.read_bytes())
-              load_names.append(dst_name)
-              total_sz += (out_mod / dst_name).stat().st_size
-          Path('modules.load').write_text('\n'.join(load_names) + '\n')
-          print(f"selected modules={len(load_names)} uncompressed_bytes={total_sz}")
-
-          s = Path('init.orig').read_text()
-          s = s.replace('O=${logout:-/dev/tty0}', 'O=${logout:-/dev/tty0}; [ -e "$O" ] || O=/dev/console')
-          s = s.replace('say() { echo "$*" | tee -a $L > $O; }', 'say() { echo "$*" >> $L; echo "$*" > /dev/kmsg 2>/dev/null; echo "$*" > $O 2>/dev/null; }')
-          old_loop = 'for m in /lib/modules/*.ko; do [ -e "$m" ] && insmod "$m" && say "loaded $m"; done'
-          new_loop = 'for n in $(cat /etc/modules.load 2>/dev/null); do [ -e "/lib/modules/$n" ] && insmod "/lib/modules/$n" 2>>$L; done; say "module load pass done, count=$(wc -l < /etc/modules.load)"'
-          assert old_loop in s
-          s = s.replace(old_loop, new_loop)
-          s = s.replace('gadget() {', 'for n in $(cat /etc/modules.load 2>/dev/null); do insmod "/lib/modules/$n" 2>/dev/null; done\nsleep 1\ngadget() {')
-          s = s.replace('grep -q \'^PARTNAME=userdata$\' "$u"', 'grep -q \'^PARTNAME=macos$\' "$u"')
-          s = s.replace('say "userdata not found"', 'say "macos not found"')
-          s = s.replace('echo 0x1d6b > $G/idVendor; echo 0x0104 > $G/idProduct',
-                        'echo 0x0525 > $G/idVendor; echo 0xa4a7 > $G/idProduct; echo 0x0200 > $G/bcdUSB')
-          s = s.replace('(sleep 300; /bin/rebootbl) &', '(sleep 300; /bin/rebootbl; /bin/busybox reboot -f) &')
-          s = s.replace('ln -s $G/functions/acm.usb0 $G/configs/c.1/', 'echo 1 > $G/os_desc/use 2>/dev/null; ln -s $G/functions/acm.usb0 $G/configs/c.1/')
-          needle = '    say "userdata=$P blocks=$B log=$(wc -c < /run/log.bin) bytes magic=$(dd if=/run/log.bin bs=8 count=1 2>/dev/null)"'
-          assert needle in s
-          extra = needle + '\n    dd if=/dev/$P of=/run/root_manifest.bin bs=4096 count=1 2>>$L\n    say "macos=$P extra dumps ok"'
-          s = s.replace(needle, extra)
-          Path('init').write_text(s)
-          print("init patched OK")
+          cmdline = b'rdinit=/init console=tty0 loglevel=4 consoleblank=0'
+          pad = lambda b: b + b'\0' * (-len(b) % page)
+          for name, osv in (('log_v0_osv0.img', 0), ('log_v0_osvlate.img', (17 << 25) | ((26 << 4) | 11))):
+              header = bytearray(page)
+              header[:8] = b'ANDROID!'
+              struct.pack_into('<10I', header, 8, len(kernel), kernel_addr, len(rd), 0x01000000, 0,
+                               0x00f00000, tags, page, 0, osv)
+              header[64:64+len(cmdline)] = cmdline
+              digest = hashlib.sha1()
+              for sec in (kernel, rd, b''):
+                  digest.update(sec)
+                  digest.update(struct.pack('<I', len(sec)))
+              header[576:596] = digest.digest()
+              image = bytes(header) + pad(kernel) + pad(rd)
+              Path(name).write_bytes(image)
+              print('BUILT', name, len(image), 'os_version', hex(osv))
           PY
 
-          ARGS=(--boot boot_sheng_singleboot.img --busybox busybox --rebootbl rebootbl --out log.img --header-version 4 --os-version 0x220001a8 --append panic=5 --append qcom_scm.download_mode=off)
-          for f in mods_out/*.ko; do
-            ARGS+=(--file "lib/modules/$(basename "$f")=$f")
-          done
-          ARGS+=(--file "etc/modules.load=modules.load")
-          python3 build-linux-log-boot.py "${ARGS[@]}"
-          ls -lh log.img
-
-      - name: upload log reader
+      - name: upload
         uses: actions/upload-artifact@v4
         with:
-          name: sheng-log-reader-v2
+          name: sheng-usb-log-v3
           retention-days: 7
           if-no-files-found: error
-          path: work/log.img
+          path: |
+            work/log_v0_osv0.img
+            work/log_v0_osvlate.img
