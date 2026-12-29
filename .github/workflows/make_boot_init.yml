@@ -28,7 +28,8 @@ jobs:
           git remote add origin https://github.com/tianocore/edk2.git
           git fetch --depth 1 origin cfb93724a06ff86ff5ba971413368a7809ee42a5
           git checkout -q FETCH_HEAD
-          make -C BaseTools/Source/C -j"$(nproc)"
+          make -C BaseTools/Source/C -j"$(nproc)" libs
+          make -C BaseTools/Source/C TianoCompress
           test -x BaseTools/Source/C/bin/TianoCompress
           sudo cp BaseTools/Source/C/bin/TianoCompress /usr/local/bin/TianoCompress
           which TianoCompress
