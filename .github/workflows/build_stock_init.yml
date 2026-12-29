@@ -1,0 +1,25 @@
+name: build-stock-init
+on:
+  push:
+    branches: [dual-macos]
+    paths:
+      - package/usb-log/sheng_init.c
+      - .github/workflows/build_stock_init.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -y && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - run: aarch64-linux-gnu-gcc -static -Os -Wall ../package/usb-log/sheng_init.c -o sheng_init
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-stock-init
+          retention-days: 7
+          path: sheng_init
