@@ -1,0 +1,102 @@
+name: build-log-reader
+
+on:
+  push:
+    branches: [dual-macos]
+    paths:
+      - .github/workflows/build_log_reader.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: deps
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y g++-aarch64-linux-gnu zstd file curl
+
+      - name: download kernel, busybox and modules
+        run: |
+          set -e
+          mkdir -p work/ext
+          cd work
+          curl -fL --retry 5 -o boot_sheng_singleboot.img "https://github.com/ianchb/sm8550-mainline/releases/download/7.3.4/boot_sheng_singleboot.img"
+          curl -fL --retry 5 -o linux-xiaomi-sheng.deb "https://github.com/ianchb/sm8550-mainline/releases/download/7.3.4/linux-xiaomi-sheng.deb"
+          curl -fL --retry 5 -o busybox.deb "http://ports.ubuntu.com/ubuntu-ports/pool/main/b/busybox/busybox-static_1.37.0-4ubuntu1_arm64.deb" || \
+            curl -fL --retry 5 -o busybox.deb "http://ports.ubuntu.com/ubuntu-ports/pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3.1_arm64.deb"
+          dpkg-deb -x busybox.deb bb_root
+          cp bb_root/bin/busybox busybox
+          chmod +x busybox
+          file busybox
+          python3 -c "
+          b = open('busybox', 'rb').read(20)
+          import struct
+          assert b[:4] == b'\x7fELF' and struct.unpack('<H', b[18:20])[0] == 183, 'busybox not aarch64 ELF'
+          print('busybox aarch64 ELF verified')
+          "
+          dpkg-deb --fsys-tarfile linux-xiaomi-sheng.deb > data.tar
+          tar -tf data.tar | grep -E 'reboot.*mode.*\.ko' | head -n 20 || true
+          tar -xf data.tar -C ext $(tar -tf data.tar | grep -E '/(nvmem-reboot-mode|syscon-reboot-mode|reboot-mode)\.ko(\.zst)?$' | head -n 4) || true
+          find ext -name '*.ko.zst' -exec zstd -d {} --rm \; || true
+          find ext -name '*.ko' | head -n 30
+
+      - name: fetch sources and patch init for macos partition
+        run: |
+          set -e
+          cd work
+          BASE="https://raw.githubusercontent.com/hhxxhzy/UniXNU-sheng/dual-macos-v101/package/linux-log"
+          curl -fL -o build-linux-log-boot.py "$BASE/build-linux-log-boot.py"
+          curl -fL -o init "$BASE/init"
+          curl -fL -o rebootbl.cpp "$BASE/rebootbl.cpp"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('init')
+          s = p.read_text()
+          assert 'PARTNAME=userdata$' in s
+          s = s.replace("grep -q '^PARTNAME=userdata$' \"$u\"", "grep -q '^PARTNAME=macos$' \"$u\"")
+          s = s.replace('say "userdata not found"', 'say "macos not found"')
+          # use Windows-inbox usbser compatible VID/PID
+          s = s.replace('echo 0x1d6b > $G/idVendor; echo 0x0104 > $G/idProduct',
+                        'echo 0x0525 > $G/idVendor; echo 0xa4a7 > $G/idProduct; echo 0x0200 > $G/bcdUSB')
+          # also dump root manifest block and data store head blocks alongside log.bin
+          needle = '    say "userdata=$P blocks=$B log=$(wc -c < /run/log.bin) bytes magic=$(dd if=/run/log.bin bs=8 count=1 2>/dev/null)"'
+          extra = needle + '''
+          dd if=/dev/$P of=/run/root_manifest.bin bs=4096 count=1 2>>$L
+          dd if=/dev/$P of=/run/data_head.bin bs=4096 skip=$((B - 262144 - 26214400)) count=64 2>>$L
+          say "macos=$P extra dumps ok"'''
+          assert needle in s, "anchor not found in init"
+          s = s.replace(needle, extra)
+          p.write_text(s)
+          print("init patched OK")
+          PY
+
+      - name: compile rebootbl and build log.img
+        run: |
+          set -e
+          cd work
+          aarch64-linux-gnu-g++ -nostdlib -static -fno-stack-protector -fno-exceptions -fno-rtti -Wl,-e,start -o rebootbl rebootbl.cpp
+          python3 -c "
+          import struct
+          b = open('rebootbl', 'rb').read(20)
+          assert b[:4] == b'\x7fELF' and struct.unpack('<H', b[18:20])[0] == 183
+          print('rebootbl aarch64 ELF verified')
+          "
+          KO=$(find ext -name 'nvmem-reboot-mode.ko' | head -n 1)
+          if [ -z "$KO" ]; then KO=$(find ext -name '*reboot*mode*.ko' | head -n 1); fi
+          echo "Using module: $KO"
+          ARGS=(--boot boot_sheng_singleboot.img --busybox busybox --rebootbl rebootbl --module "$KO" --os-version 0x220001a8 --header-version 4 --out log.img)
+          python3 build-linux-log-boot.py "${ARGS[@]}"
+          ls -lh log.img
+
+      - name: upload log reader
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-log-reader
+          retention-days: 7
+          if-no-files-found: error
+          path: work/log.img
