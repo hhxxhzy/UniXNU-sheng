@@ -30,7 +30,7 @@ jobs:
           curl -fL --retry 5 -o busybox.deb "http://ports.ubuntu.com/ubuntu-ports/pool/main/b/busybox/busybox-static_1.37.0-4ubuntu1_arm64.deb" || \
             curl -fL --retry 5 -o busybox.deb "http://ports.ubuntu.com/ubuntu-ports/pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3.1_arm64.deb"
           dpkg-deb -x busybox.deb bb_root
-          cp bb_root/bin/busybox busybox
+          cp "$(find bb_root -name busybox -type f | head -n1)" busybox
           chmod +x busybox
           file busybox
           python3 -c "
