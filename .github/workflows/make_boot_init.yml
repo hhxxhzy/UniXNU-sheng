@@ -1,0 +1,159 @@
+name: make-boot-init
+
+on:
+  push:
+    branches: [dual-macos]
+    paths:
+      - .github/workflows/make_boot_init.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: deps
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y mtools uuid-dev build-essential curl
+
+      - name: build TianoCompress (pinned edk2 BaseTools)
+        run: |
+          mkdir -p edk2 && cd edk2
+          git init -q
+          git remote add origin https://github.com/tianocore/edk2.git
+          git fetch --depth 1 origin cfb93724a06ff86ff5ba971413368a7809ee42a5
+          git checkout -q FETCH_HEAD
+          make -C BaseTools/Source/C -j"$(nproc)"
+          test -x BaseTools/Source/C/bin/TianoCompress
+          sudo cp BaseTools/Source/C/bin/TianoCompress /usr/local/bin/TianoCompress
+          which TianoCompress
+
+      - name: fetch sources and artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p work
+          cd work
+          curl -fsSL -o ramdisk_codec.py https://raw.githubusercontent.com/UniXNU/UniXNU/45d3308c932cc32ee3b604900ed4e347a4ba59d1/scripts/unixnu/ramdisk.py
+          head -n 20 ramdisk_codec.py
+          ART_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/52424003850/artifacts")
+          echo "$ART_JSON" > arts.json
+          ART_ID=$(python3 -c "import json; d=json.load(open('arts.json')); print([a['id'] for a in d['artifacts'] if a['name']=='images-macos-16k-12gb'][0])")
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -o images.zip \
+            "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/$ART_ID/zip"
+          mkdir -p images && cd images && python3 -c "import zipfile; zipfile.ZipFile('../images.zip').extractall('.')"
+          ls -lh boot/boot-12gb.img payload/payload.img
+
+      - name: patch unixnu.toml and repack boot image
+        run: |
+          cd work
+          cat > patch_boot.py <<'PY'
+          import struct, hashlib, json, gzip, zlib, subprocess, sys, re, shutil
+          from pathlib import Path
+          sys.path.insert(0, str(Path.cwd()))
+          import ramdisk_codec as rc
+
+          boot_orig = Path('images/boot/boot-12gb.img').read_bytes()
+          man = json.loads(Path('images/package.manifest.json').read_text())
+          orig_sha = hashlib.sha256(Path('images/payload/payload.img').read_bytes()).hexdigest()
+          assert orig_sha == man['outputs']['payload']['sha256'], "payload sha mismatch"
+
+          subprocess.run(['mcopy', '-i', 'images/payload/payload.img', '::/EFI/UniXNU/unixnu.toml', 'unixnu_before.toml'], check=True)
+          orig_txt = Path('unixnu_before.toml').read_text()
+          print('--- ORIGINAL unixnu.toml ---')
+          print(orig_txt)
+
+          new_txt, n1 = re.subn(r'(?m)^timeout\s*=\s*\d+', 'timeout = 3', orig_txt, count=1)
+          assert n1 == 1, 'timeout not found'
+
+          m = re.search(r'(\[\[entry\]\][\s\S]*?\bid\s*=\s*"xnu"[\s\S]*?)(?=\[\[|\Z)', new_txt)
+          assert m, 'xnu entry not found'
+          blk = m.group(1)
+          ma = re.search(r'(?m)^args\s*=\s*"([^"]*)"$', blk)
+          assert ma, 'xnu args not found'
+          old_args = ma.group(1)
+          assert 'data-reset' not in old_args
+          new_args = old_args + ' data-reset=1 aks-data-identity=2'
+          new_blk = blk[:ma.start(1)] + new_args + blk[ma.end(1):]
+          new_txt = new_txt[:m.start(1)] + new_blk + new_txt[m.end(1):]
+
+          Path('unixnu_after.toml').write_text(new_txt)
+          shutil.copyfile('images/payload/payload.img', 'payload_mod.img')
+          subprocess.run(['mcopy', '-o', '-i', 'payload_mod.img', 'unixnu_after.toml', '::/EFI/UniXNU/unixnu.toml'], check=True)
+          subprocess.run(['mcopy', '-i', 'payload_mod.img', '::/EFI/UniXNU/unixnu.toml', 'unixnu_verify.toml'], check=True)
+          verified = Path('unixnu_verify.toml').read_text()
+          assert verified.strip() == new_txt.strip(), 'mcopy readback mismatch'
+          print('--- PATCHED unixnu.toml xnu args tail ---')
+          print(new_args[-200:])
+
+          rc.encode('payload_mod.img', 'payload_mod.packed')
+          rc.decode('payload_mod.packed', 'payload_roundtrip.img')
+          assert Path('payload_roundtrip.img').read_bytes() == Path('payload_mod.img').read_bytes(), 'FAT roundtrip mismatch'
+          packed_new = Path('payload_mod.packed').read_bytes()
+          assert packed_new[:8] == b'UNXNFAT1'
+          print('new packed UNXNFAT1 bytes:', len(packed_new))
+
+          ksz = struct.unpack_from('<I', boot_orig, 8)[0]
+          ver = struct.unpack_from('<I', boot_orig, 40)[0]
+          hdr_size = struct.unpack_from('<I', boot_orig, 52)[0]
+          page = 4096
+          kstart = page * max(1, (hdr_size + page - 1)//page)
+          kend = kstart + ksz
+          obj = zlib.decompressobj(16 + zlib.MAX_WBITS)
+          dec = obj.decompress(boot_orig[kstart:kend]) + obj.flush()
+          tree = obj.unused_data
+          print('orig combined len:', len(dec), 'tree len:', len(tree), 'img_size@0x10:', hex(struct.unpack_from('<Q', dec, 0x10)[0]))
+          assert tree[:4] == b'\xd0\x0d\xfe\xed'
+
+          needle = struct.pack('<8sQII', b'UNXNFAT1', 268435456, 1024*1024, 256)
+          off = dec.find(needle)
+          print('real UNXNFAT1 offset:', hex(off))
+          assert off > 0 and dec.find(needle, off+1) == -1, 'UNXNFAT1 header not unique'
+          cnt = struct.unpack_from('<I', dec, off+20)[0]
+          entries = [struct.unpack_from('<II', dec, off+24+8*i) for i in range(cnt)]
+          last_end = max(o+s for o,s in entries)
+          print('orig last chunk end abs:', hex(off+last_end), 'dec len:', hex(len(dec)))
+
+          shim_fd = dec[:off]
+          combined_new = bytearray(shim_fd + packed_new)
+          pad = (-len(combined_new)) & 0xfff
+          if pad:
+              combined_new.extend(b'\x00' * pad)
+          if combined_new[56:60] == b'ARM\x64':
+              struct.pack_into('<Q', combined_new, 0x10, len(combined_new))
+          kernel_new = gzip.compress(bytes(combined_new), mtime=0) + tree
+          print('new kernel bytes:', len(kernel_new), '(orig:', ksz, ')')
+
+          hdr = bytearray(boot_orig[:page])
+          struct.pack_into('<I', hdr, 8, len(kernel_new))
+          out = bytes(hdr) + kernel_new
+          out += b'\x00' * ((-len(out)) % page)
+          Path('boot-init-12gb.img').write_bytes(out)
+
+          nb = Path('boot-init-12gb.img').read_bytes()
+          assert nb[:8] == b'ANDROID!'
+          nksz = struct.unpack_from('<I', nb, 8)[0]
+          assert nksz == len(kernel_new)
+          nobj = zlib.decompressobj(16 + zlib.MAX_WBITS)
+          ndec = nobj.decompress(nb[kstart:kstart+nksz]) + nobj.flush()
+          assert nobj.unused_data == tree
+          assert ndec[off:off+len(packed_new)] == packed_new
+          print('REPACK VERIFIED OK, size:', len(nb))
+          PY
+          python3 patch_boot.py
+
+      - name: upload one-shot init boot
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-init-one-shot
+          retention-days: 7
+          path: |
+            work/boot-init-12gb.img
+            work/unixnu_after.toml
