@@ -54,6 +54,10 @@ static uint64_t prev_max_seq = 0;
 static volatile int prev_dump_sent = 0;
 static int wd_fd = -1;
 
+static void find_ring_device(void);
+static void dump_pstore(void);
+static void set_usb_role_device(void);
+
 static uint32_t rd32(const unsigned char *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
