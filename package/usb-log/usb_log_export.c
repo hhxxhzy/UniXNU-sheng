@@ -131,7 +131,7 @@ static int find_macos(char *part_name, size_t cap, char *all_parts, size_t all_c
                     strcat(all_parts, line);
                     strcat(all_parts, ";");
                 }
-                if (strcmp(line + 9, "macos") == 0) {
+                if (strcmp(line + 9, "unixnu") == 0) {
                     snprintf(part_name, cap, "%s", e->d_name);
                     closedir(d);
                     return 0;
